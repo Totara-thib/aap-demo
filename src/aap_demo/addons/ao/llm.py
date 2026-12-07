@@ -4,6 +4,10 @@ Settings come from the environment, then ``addons.options.ao`` in config.yaml,
 then the Bash command's ``~/.aap-demo/config`` (ADR-045). The external API key
 is read from ``AO_LLM_API_KEY``, else a 0600 file in the Python state
 directory, else the Bash command's ``~/.aap-demo/ao/llm-api-key``.
+
+The ``ollama`` provider is the host's Ollama (ADR-046). It has no default model:
+``OLLAMA_MODEL``, else the model ``enable ao`` saved, else "" until
+:func:`aap_demo.addons.ao.host_ollama.prepare` chooses one.
 """
 
 from __future__ import annotations
@@ -11,17 +15,19 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
-from aap_demo.addons.common.state import options_for
+from aap_demo.addons.ao import host_ollama
+from aap_demo.addons.common.state import options_for, save_options_for
+from aap_demo.core import prompts
 from aap_demo.core.context import AppContext
 from aap_demo.core.errors import AddonError, UsageError
 
 PROVIDERS = ("ollama", "external", "none")
 DEFAULT_PROVIDER = "ollama"
+PROMPT_DEFAULT_PROVIDER = "none"
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_EXTERNAL_MODEL = "gpt-6-luna"
-DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
 KEY_FILE = "llm-api-key"
 #: config.yaml ``addons.options.ao`` key -> environment variable.
 OPTION_ENV = {
@@ -64,6 +70,35 @@ def configured_provider(ctx: AppContext) -> str:
     return _value(ctx, "llm_provider", _legacy(ctx))
 
 
+def choose_provider(ctx: AppContext, *, read: Callable[[str], str] = input) -> str:
+    """Resolve and persist the provider, prompting only when none is configured."""
+    configured = configured_provider(ctx)
+    if configured:
+        return configured
+
+    provider = PROMPT_DEFAULT_PROVIDER
+    if prompts.can_ask(ctx.env):
+        ctx.console.out("Choose an AO LLM provider:")
+        ctx.console.out("  1) Ollama running on this machine")
+        ctx.console.out("  2) An external OpenAI-compatible provider")
+        ctx.console.out("  3) No LLM (agentic demos unavailable)")
+        try:
+            choice = read("Choice [3]: ").strip()
+        except EOFError:
+            choice = ""
+        provider = {"1": "ollama", "2": "external", "3": "none", "": PROMPT_DEFAULT_PROVIDER}.get(
+            choice, ""
+        )
+        if not provider:
+            raise UsageError(
+                "Invalid AO LLM provider choice",
+                hint="Choose 1 for Ollama, 2 for an external provider, or 3 for no LLM.",
+            )
+
+    save_options_for(ctx, "ao", {**options_for(ctx, "ao"), "llm_provider": provider})
+    return provider
+
+
 def settings(ctx: AppContext) -> Settings:
     legacy = _legacy(ctx)
     provider = _value(ctx, "llm_provider", legacy) or DEFAULT_PROVIDER
@@ -73,13 +108,15 @@ def settings(ctx: AppContext) -> Settings:
             hint="Use ollama, external, or none.",
         )
     if provider == "ollama":
-        model = str(
-            ctx.env.get("WIRE_OLLAMA_MODEL") or ctx.env.get("OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL
+        # The external provider's saved URL and model do not apply here.
+        return Settings(
+            provider=provider,
+            base_url=str(ctx.env.get("AO_LLM_BASE_URL") or "").strip() or host_ollama.CLUSTER_URL,
+            model=host_ollama.requested_model(ctx),
         )
-    else:
-        model = _value(ctx, "llm_model", legacy) or DEFAULT_EXTERNAL_MODEL
-        if model == "luna":
-            model = DEFAULT_EXTERNAL_MODEL
+    model = _value(ctx, "llm_model", legacy) or DEFAULT_EXTERNAL_MODEL
+    if model == "luna":
+        model = DEFAULT_EXTERNAL_MODEL
     return Settings(
         provider=provider,
         base_url=_value(ctx, "llm_base_url", legacy) or DEFAULT_BASE_URL,

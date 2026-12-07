@@ -12,10 +12,11 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from aap_demo import data as packaged
 from aap_demo.cluster import coredns, preflight, pull_secret
@@ -36,6 +37,10 @@ SSH_ATTEMPTS = 60
 SSH_PAUSE_SECONDS = 3.0
 API_ATTEMPTS = 60
 API_PAUSE_SECONDS = 5.0
+# After the nip.io restart the node can stay not-ready for ~10 minutes on a
+# fresh VM, while the API already answers.
+NODE_READY_ATTEMPTS = 90
+NODE_READY_PAUSE_SECONDS = 10.0
 DESTROY_CONFIRM_SECONDS = 10
 METRICS_SERVER_URL = (
     "https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml"
@@ -43,6 +48,11 @@ METRICS_SERVER_URL = (
 NIPIO_DOMAIN = "127.0.0.1.nip.io"
 METRICS_APPLY_RETRIES = 2
 METRICS_APPLY_RETRY_SECONDS = 15
+
+#: CRC uses user-mode networking here, where host-network-access applies.
+HOST_NETWORK_SYSTEMS = ("Darwin", "Windows")
+#: Set to false, 0, no or off to create the VM without host network access.
+HOST_NETWORK_ENV = "AAP_DEMO_HOST_NETWORK_ACCESS"
 
 HostResources = Tuple[int, int]
 
@@ -409,6 +419,31 @@ def _install_metrics(ctx: AppContext, *, sleep: Callable[[float], None] = time.s
     ctx.console.checkpoint("metrics-server installed")
 
 
+def _wait_for_node(ctx: AppContext, *, sleep: Callable[[float], None]) -> None:
+    """Wait until the node takes pods, before anything is scheduled on it.
+
+    The MicroShift API check only proves the API answers. Without this wait,
+    NFS's 240s window ran out while the node was still tainted not-ready.
+    """
+    ctx.console.step("Waiting for the node")
+    shown = ""
+    for attempt in range(NODE_READY_ATTEMPTS):
+        blocker = infra_crc.node_blocker(ctx.runner, ctx.kubeconfig)
+        if blocker is None:
+            ctx.console.checkpoint("Node is ready for pods")
+            return
+        if blocker != shown:
+            ctx.console.progress(f"Waiting: {blocker}")
+            shown = blocker
+        if attempt < NODE_READY_ATTEMPTS - 1:
+            sleep(NODE_READY_PAUSE_SECONDS)
+    minutes = int(NODE_READY_ATTEMPTS * NODE_READY_PAUSE_SECONDS // 60)
+    raise AapDemoError(
+        f"The node was not ready for pods after {minutes} minutes: {shown}",
+        hint="Check it with: kubectl describe nodes. When it is Ready, run the command again.",
+    )
+
+
 def _nfs_available(ctx: AppContext, *deployments: str, timeout: str) -> bool:
     # Detach so kubectl's watch cannot draw on the terminal and leave a
     # second copy of the live checklist line behind.
@@ -590,6 +625,27 @@ def _target_version(ctx: AppContext, home: Path, state: str) -> Optional[ocp_ver
     return target
 
 
+def host_network_access(ctx: AppContext) -> bool:
+    """Whether a new VM gets CRC host-network-access. On unless turned off."""
+    value = (ctx.env.get(HOST_NETWORK_ENV) or "true").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+_PLAIN_ARG = re.compile(r"[A-Za-z0-9_.:\\/=+-]+")
+
+
+def _shell_command(argv: List[str], *, windows: Optional[bool] = None) -> str:
+    """argv to paste into the user's shell.
+
+    On Windows anything but plain path characters is double-quoted: ``&``,
+    ``^`` and spaces are literal inside quotes in both cmd.exe and
+    PowerShell, and a Windows path cannot contain ``"``.
+    """
+    if not (os.name == "nt" if windows is None else windows):
+        return shlex.join(argv)
+    return " ".join(arg if _PLAIN_ARG.fullmatch(arg) else f'"{arg}"' for arg in argv)
+
+
 def create(
     ctx: AppContext,
     *,
@@ -646,10 +702,12 @@ def _create(
     if platform.system() == "Linux" and not (home / ".crc" / "crc-http.sock").is_socket():
         ctx.console.warn("CRC daemon socket is missing. Start it with: crc daemon")
 
+    status: Dict[str, Any] = {}
     if which("crc") is None:
         state = infra_crc.STATE_NOT_CREATED
     else:
-        state = infra_crc.get_state(ctx.runner)
+        status = infra_crc.status_json(ctx.runner)
+        state = infra_crc.state_from_status(status)
         if state == infra_crc.STATE_RUNNING:
             raise AapDemoError(
                 "CRC is already running",
@@ -677,6 +735,10 @@ def _create(
                 hint="Run 'aap-demo destroy --yes' and then 'aap-demo create'.",
             )
         state = infra_crc.STATE_NOT_CREATED
+        status = {}
+    if not infra_crc.instance_from_status(status, home):
+        # A new VM: what was recorded about the old cluster no longer holds (#387).
+        _forget_old_cluster(ctx)
     steps = [
         "MicroShift",
         "Checking host resources",
@@ -688,6 +750,7 @@ def _create(
         "Configuring the nip.io base domain",
         "Waiting for the MicroShift API",
         "Configuring kubeconfig",
+        "Waiting for the node",
     ]
     if which("podman"):
         steps.append("Registering the podman remote connection")
@@ -725,9 +788,48 @@ def _create(
     ctx.runner.run(["crc", "config", "set", "preset", "microshift"])
     ctx.console.progress("CRC preset: microshift")
 
+    if state == infra_crc.STATE_NOT_CREATED and platform.system() in HOST_NETWORK_SYSTEMS:
+        # Lets pods reach the host, such as AO's Ollama (ADR-046). CRC applies
+        # it only to a VM it creates after crc setup.
+        allow = host_network_access(ctx)
+        result = ctx.runner.run(
+            ["crc", "config", "set", "host-network-access", "true" if allow else "false"]
+        )
+        if not result.ok:
+            detail = (result.stderr or result.stdout or "").strip()
+            if not allow:
+                # The user asked for no host access; do not create a VM that may have it.
+                raise AapDemoError(
+                    "Could not turn off CRC host-network-access",
+                    hint=detail
+                    or f"Run crc config set host-network-access false, or unset "
+                    f"{HOST_NETWORK_ENV}.",
+                )
+            ctx.console.warn(
+                "Could not turn on CRC host-network-access, so AO's ollama provider will not "
+                "reach Ollama on this host." + (f" {detail}" if detail else "")
+            )
+        elif allow:
+            ctx.console.progress("CRC host network access: on")
+            ctx.console.note(
+                "Pods in the VM can reach services on this host's 127.0.0.1, such as Ollama. "
+                f"To create the VM without it, set {HOST_NETWORK_ENV}=false."
+            )
+        else:
+            ctx.console.progress(f"CRC host network access: off ({HOST_NETWORK_ENV})")
+            ctx.console.note(
+                "AO's ollama provider cannot reach Ollama on this host. "
+                "Use AO_LLM_PROVIDER=external instead."
+            )
+
     if state == infra_crc.STATE_NOT_CREATED:
         ctx.console.progress("Running CRC setup...")
-        setup = ctx.runner.run(["crc", "setup"], sink=ctx.console.log_sink(verbose=ctx.verbose))
+        # Without -b, setup downloads the bundle this CRC ships even when create
+        # starts another one. A local file is extracted, not downloaded.
+        setup_argv = ["crc", "setup"]
+        if bundle_path is not None:
+            setup_argv += ["-b", str(bundle_path)]
+        setup = ctx.runner.run(setup_argv, sink=ctx.console.log_sink(verbose=ctx.verbose))
         if not setup.ok:
             release = infra_crc.managed_crc_release()
             raise AapDemoError(
@@ -736,8 +838,8 @@ def _create(
                     "crc setup uses sudo to run setcap cap_net_bind_service=+ep "
                     "on the crc binary (CAP_NET_BIND_SERVICE) so CRC can bind low "
                     "ports without staying root. aap-demo does not grant that "
-                    "capability. Run `crc setup` in a terminal where sudo can "
-                    "prompt, then `aap-demo create` again. To keep an older CRC "
+                    f"capability. Run `{_shell_command(setup_argv)}` in a terminal where "
+                    "sudo can prompt, then `aap-demo create` again. To keep an older CRC "
                     "that is already installed, lower the MicroShift floor for "
                     "this command: CRC_VERSION=4.21 aap-demo create. That is the "
                     "same override `aap-demo deploy` accepts."
@@ -800,6 +902,7 @@ def _create(
     destination = kubeconfig_mod.sync(ctx.runner, key=key, destination=ctx.kubeconfig)
     kubeconfig_mod.activate_context(destination, kubeconfig_mod.default_kubeconfig_file(home))
     ctx.console.checkpoint(f"Kubeconfig saved to {display_path(destination, home)}")
+    _wait_for_node(ctx, sleep=sleep)
 
     podman = which("podman")
     if podman:
@@ -875,6 +978,19 @@ def _create(
     )
 
 
+def _forget_old_cluster(ctx: AppContext) -> None:
+    """Drop the addon state that described a VM that no longer exists.
+
+    Fleet's stored UIDs would make it refuse the next cluster, and a stale
+    ``addons.enabled`` makes commands skip installs they need (#387).
+    """
+    from aap_demo.addons.common.state import forget_enabled
+    from aap_demo.addons.fleet.state import forget_cluster_state
+
+    forget_enabled(ctx)
+    forget_cluster_state(ctx)
+
+
 def destroy(
     ctx: AppContext,
     *,
@@ -934,10 +1050,7 @@ def destroy(
     if not deleted.ok:
         raise AapDemoError("CRC delete failed — config preserved")
     ctx.console.checkpoint("CRC cluster deleted")
-    # Fleet went with the VM. Its stored UIDs would make it refuse the next cluster.
-    from aap_demo.addons.fleet.state import forget_cluster_state
-
-    forget_cluster_state(ctx)
+    _forget_old_cluster(ctx)
 
     if podman:
         ctx.console.step("Removing the podman connection")

@@ -11,7 +11,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from aap_demo.cli import addons as addons_cli
 from aap_demo.cli import completion as completion_cli
@@ -96,11 +96,66 @@ class _VersionAction(argparse.Action):
         super().__init__(option_strings, dest, **kwargs)
 
     def __call__(self, parser: argparse.ArgumentParser, *_args: Any, **_kwargs: Any) -> None:
-        info = version_mod.version_info()
         # stdout, like argparse's own version action.
-        sys.stdout.write(f"aap-demo {info.full_version or info.version}\n")
+        sys.stdout.write(f"aap-demo {version_mod.version_info().label}\n")
         sys.stdout.flush()
         parser.exit()
+
+
+#: Commands that change the cluster and run for minutes. Their output is what
+#: people paste when something fails, so it starts with the version.
+ANNOUNCE_VERSION = frozenset(
+    {
+        "create",
+        "deploy",
+        "deploy-all",
+        "start",
+        "redeploy",
+        "redeploy-all",
+        "destroy",
+        "enable",
+        "disable",
+    }
+)
+
+
+def version_label() -> str:
+    """:attr:`VersionInfo.label`, falling back to the package version.
+
+    Used in error output, which a failed version lookup must never hide.
+    ``-V`` and ``aap-demo version`` read the label directly.
+    """
+    try:
+        return version_mod.version_info().label
+    except Exception:  # noqa: BLE001 - a version lookup must never hide the real output
+        return version_mod.display_version()
+
+
+def _announce_version(ctx: AppContext, command: str) -> None:
+    """One dim line on stderr, so --output json and yaml stay clean on stdout."""
+    if command not in ANNOUNCE_VERSION or ctx.quiet or output_mod.is_structured(ctx.output):
+        return
+    ctx.console.err(f"aap-demo {version_label()}", color="dim")
+
+
+class _Parser(argparse.ArgumentParser):
+    """Usage errors end with the version too. Subcommand parsers inherit this class."""
+
+    #: Set from the command line before parsing; quiet and json/yaml skip it.
+    version_footer = True
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        footer = f"  aap-demo {version_label()}\n" if _Parser.version_footer else ""
+        self.exit(2, f"{self.prog}: error: {message}\n{footer}")
+
+
+def _footer_wanted(argv: Sequence[str], resolved: Mapping[str, Any]) -> bool:
+    """False for --quiet and --output json|yaml, read before the parser runs."""
+    if "-q" in argv or "--quiet" in argv or bool(resolved.get("core", {}).get("quiet")):
+        return False
+    presented = output_mod.normalize(_peek_global(argv, "--output") or "rich")
+    return not output_mod.is_structured(presented)
 
 
 class _Formatter(argparse.RawDescriptionHelpFormatter):
@@ -154,10 +209,10 @@ def build_parser(
 ) -> argparse.ArgumentParser:
     values: Mapping[str, Any] = resolved or schema.defaults()
 
-    globals_parser = argparse.ArgumentParser(add_help=False)
+    globals_parser = _Parser(add_help=False)
     _add_global_options(globals_parser, values, suppress)
 
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog=PROG,
         description=DESCRIPTION,
         epilog=EPILOG,
@@ -208,6 +263,11 @@ def build_parser(
     # -- AAP lifecycle ------------------------------------------------------
     p = add("deploy", "Deploy AAP 2.7 (operator + CR)", aliases=["deploy-all"])
     add_schema_arguments(p, "deploy", resolved=values.get("deploy", {}), suppress=suppress)
+    p.add_argument(
+        "--auto-attach-subscription",
+        action="store_true",
+        help="Use your OS keyring and AAP online lookup to attach an individual developer license",
+    )
     p.set_defaults(func=lifecycle.deploy)
 
     add("clean", "Remove AAP deployment").set_defaults(func=lifecycle.clean)
@@ -377,6 +437,11 @@ def build_parser(
 
 def _add_config_command(add: Any, sub: Any) -> None:
     p = add("config", "Configure aap-demo settings")
+    p.add_argument(
+        "--clear-credentials",
+        action="store_true",
+        help="Remove the local Red Hat subscription login",
+    )
     config_sub = p.add_subparsers(dest="config_action", metavar="<ACTION>")
 
     config_sub.add_parser("list", help="Print the resolved configuration")
@@ -421,7 +486,14 @@ def _config_path(args_config: Optional[str], env: Mapping[str, str], paths: Path
     return Path(explicit).expanduser() if explicit else paths.config_file
 
 
-def _config_error_hint(path: Path) -> str:
+def _config_error_hint(path: Path, *, unknown_setting: bool = False) -> str:
+    if unknown_setting:
+        # A newer release likely wrote it; ``update`` runs past a bad config (#394).
+        return (
+            f"{path} has a setting this release does not know. If a newer aap-demo "
+            "saved it, run 'aap-demo update'. Otherwise remove or correct it with "
+            "'aap-demo config edit'."
+        )
     return (
         f"Fix {path} with 'aap-demo config edit'. "
         "Environment variables can also set configuration values."
@@ -429,9 +501,13 @@ def _config_error_hint(path: Path) -> str:
 
 
 def _runs_without_config(args: argparse.Namespace) -> bool:
-    """Commands that must keep working so a user can repair a bad configuration."""
+    """Commands that must keep working so a user can repair a bad configuration.
+
+    ``update`` reads no configuration, and a newer release may be what reads the
+    file (#394).
+    """
     command = getattr(args, "command", None)
-    if command in (None, "help", "version"):
+    if command in (None, "help", "version", "update"):
         return True
     return command == "config" and getattr(args, "config_action", None) in ("path", "edit")
 
@@ -490,9 +566,15 @@ def build_context(
 def _parse(
     argv: Sequence[str], resolved: Mapping[str, Any]
 ) -> Tuple[argparse.Namespace, argparse.Namespace, argparse.ArgumentParser]:
+    _Parser.version_footer = _Parser.version_footer and _footer_wanted(argv, resolved)
     parser = build_parser(resolved)
     args = parser.parse_args(list(argv))
     supplied = build_parser(resolved, suppress=True).parse_args(list(argv))
+    # These names mirror the deploy schema destinations in _schema_args.py.
+    if getattr(args, "auto_attach_subscription", False) and (
+        hasattr(supplied, "deploy__manifest_path") or hasattr(supplied, "deploy__auto_license")
+    ):
+        raise UsageError("Choose either --auto-attach-subscription or a manifest option.")
     # Global options live on both the root parser and (via `parents=`) every
     # subparser, so a value typed *before* the subcommand is otherwise clobbered
     # by the subparser's default. The SUPPRESS-default parse holds only what the
@@ -587,18 +669,28 @@ def _preflight(ctx: AppContext, command: str, args: argparse.Namespace) -> None:
 def _addon_needs_cluster(command: str, args: argparse.Namespace) -> bool:
     """Kubeconfig preflight for addons this command can install.
 
-    ``enable portal`` stays an addon error and does not touch the cluster.
+    ``enable portal`` and ``enable ollama`` stay addon errors and do not touch
+    the cluster.
     """
     from aap_demo.addons import needs_cluster
 
     if command == "fleet":
         return True
     if command in {"enable", "disable"}:
+        if (
+            command == "enable"
+            and getattr(args, "addon", None) == "apme-eap"
+            and sys.platform == "win32"
+        ):
+            # The addon explains how to run Ansible in WSL before kubeconfig setup.
+            return False
         if getattr(args, "addon", None) == "local-cache":
             if command == "disable":
                 return False
             action = str((getattr(args, "addon_args", None) or ["save"])[0])
             return action not in {"clear", "delete", "validate"}
+        if getattr(args, "addon", None) == "ollama" and command == "enable":
+            return False
         return needs_cluster(getattr(args, "addon", None))
     return False
 
@@ -611,6 +703,8 @@ def run(
 ) -> int:
     raw_argv: List[str] = list(sys.argv[1:] if argv is None else argv)
     environ: Dict[str, str] = dict(os.environ if env is None else env)
+    # QUIET counts even when a broken config leaves it out of the resolved values.
+    _Parser.version_footer = not config_mod.is_true(environ.get("QUIET"))
 
     paths = resolve_paths(environ)
     console = Console(quiet=config_mod.is_true(environ.get("QUIET")), env=environ)
@@ -642,7 +736,10 @@ def run(
         # command is refused below unless it can run without the configuration.
         file_data = {}
         resolved = config_mod.resolve(env={}, path=config_path)
-        config_error = ConfigError(exc.message, hint=_config_error_hint(config_path))
+        config_error = ConfigError(
+            exc.message,
+            hint=_config_error_hint(config_path, unknown_setting=exc.unknown_setting),
+        )
 
     if not raw_argv:
         if config_error is not None:
@@ -712,8 +809,13 @@ def run(
     # KUBECONFIG/context preflight, before the command runs a single
     # subprocess — bash does the same from its dispatch block.
     try:
-        _preflight(ctx, str(getattr(args, "command", "") or ""), args)
+        command = str(getattr(args, "command", "") or "")
+        _announce_version(ctx, command)
+        _preflight(ctx, command, args)
         return int(func(ctx, args) or 0)
+    except AapDemoError as exc:
+        exc.version_footer = not (ctx.quiet or output_mod.is_structured(ctx.output))
+        raise
     finally:
         ctx.console.finish()
 
@@ -724,6 +826,10 @@ def main(argv: Optional[Sequence[str]] = None, *, runner: Optional[Any] = None) 
         return run(argv, runner=runner)
     except AapDemoError as exc:
         console.error(exc.message, hint=exc.hint)
+        # Pasted errors then say which release hit them.
+        # _Parser.version_footer covers errors raised before the command runs.
+        if exc.version_footer and _Parser.version_footer:
+            console.err(f"  aap-demo {version_label()}", color="dim")
         return exc.exit_code
     except KeyboardInterrupt:  # pragma: no cover - interactive only
         console.err("Interrupted.")

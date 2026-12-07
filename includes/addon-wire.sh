@@ -25,6 +25,8 @@ REPO_ROOT="${REPO_ROOT:-${_WIRE_SCRIPT_DIR}/..}"
 source "${_WIRE_SCRIPT_DIR}/aap-demo-paths.sh"
 # shellcheck source=ao-llm.sh
 source "${_WIRE_SCRIPT_DIR}/ao-llm.sh"
+# shellcheck source=ao-host-ollama.sh
+source "${_WIRE_SCRIPT_DIR}/ao-host-ollama.sh"
 
 NAMESPACE="${NAMESPACE:-aap-operator}"
 AO_NAMESPACE="${AO_NAMESPACE:-automation-orchestrator}"
@@ -35,7 +37,8 @@ WIRE_AAP_CREDENTIAL_NAME="${WIRE_AAP_CREDENTIAL_NAME:-aap-demo AAP Token}"
 WIRE_MCP_CREDENTIAL_NAME="${WIRE_MCP_CREDENTIAL_NAME:-aap-demo MCP Token}"
 WIRE_AAP_OAUTH_APP_NAME="${WIRE_AAP_OAUTH_APP_NAME:-Automation Orchestrator (aap-demo)}"
 WIRE_AO_LIST_LIMIT="${WIRE_AO_LIST_LIMIT:-100}"
-WIRE_OLLAMA_MODEL="${WIRE_OLLAMA_MODEL:-${OLLAMA_MODEL:-qwen2.5:3b}}"
+# The host Ollama model chosen by enable ao (ADR-046). There is no default.
+WIRE_OLLAMA_MODEL="${WIRE_OLLAMA_MODEL:-${OLLAMA_MODEL:-}}"
 
 export KUBECONFIG="${KUBECONFIG:-$(aap_demo_resolve_kubeconfig "${KUBECONFIG:-}")}"
 
@@ -82,19 +85,20 @@ wire_mcp_deployed() {
     || kubectl get deployment aap-mcp-server -n "$NAMESPACE" >/dev/null 2>&1
 }
 
-wire_ollama_deployed() {
-  kubectl get deployment ollama -n aap-demo-ollama &>/dev/null 2>&1
-}
-
-wire_ollama_route_host() {
-  kubectl get route ollama -n aap-demo-ollama \
-    -o jsonpath='{.spec.host}' 2>/dev/null
-}
-
+# AO calls the host's Ollama (ADR-046): 192.168.127.254 through CRC, or AO_LLM_BASE_URL.
 wire_ollama_url_for_ao() {
-  local route
-  route=$(wire_ollama_route_host)
-  [ -n "$route" ] && printf 'https://%s/v1\n' "$route"
+  ao_host_ollama_base_url
+}
+
+# The LLM URL's host, for AO's integration allow-list. Empty unless the provider is ollama.
+wire_ollama_allowed_host() {
+  local url host
+  [ "${AO_LLM_PROVIDER:-ollama}" = ollama ] || return 0
+  url=$(wire_ollama_url_for_ao)
+  host="${url#*://}"
+  host="${host%%/*}"
+  host="${host%:*}"
+  [ -n "$host" ] && printf '%s\n' "$host"
 }
 
 wire_apd_installed() {
@@ -134,7 +138,7 @@ wire_aap_url_for_ao() {
 }
 
 wire_mcp_in_cluster_url() {
-  local svc="${1:-aap-mcp-server}"
+  local svc=aap-mcp-server
   local port
   port=$(kubectl get svc "$svc" -n "$NAMESPACE" \
     -o jsonpath='{.spec.ports[0].port}' 2>/dev/null || echo 8086)
@@ -219,7 +223,13 @@ wire_ao_integration_allowed_hosts_json() {
     printf 'aap.%s.svc.cluster.local\n' "$NAMESPACE"
     printf 'aap-mcp-server.%s.svc.cluster.local\n' "$NAMESPACE"
     h=$(wire_mcp_route_host) && [ -n "$h" ] && printf '%s\n' "$h"
-    h=$(wire_ollama_route_host) && [ -n "$h" ] && printf '%s\n' "$h"
+    # Ollama is optional for AO wiring. A missing host must not fail the
+    # collector pipeline when the caller uses pipefail.
+    if h=$(wire_ollama_allowed_host); then
+      if [ -n "$h" ]; then
+        printf '%s\n' "$h"
+      fi
+    fi
   } | awk 'NF && !seen[$0]++' | jq -R . | jq -s -c .
 }
 
@@ -271,12 +281,41 @@ wire_ao_restart_remaining_ao_deployments() {
   done
 }
 
+wire_ao_rollout_timeout() {
+  local timeout="${AO_ROLLOUT_TIMEOUT:-300}"
+  if [[ ! "$timeout" =~ ^[0-9]+$ ]] || ((10#$timeout < 1)); then
+    wire_warn "AO_ROLLOUT_TIMEOUT must be a positive integer"
+    return 1
+  fi
+  printf '%s\n' "$((10#$timeout))"
+}
+
 wire_ao_wait_for_workload_rollout() {
-  local dep
+  local dep failed=0 rc deadline="${1:-}" timeout remaining
+  if [ -z "$deadline" ]; then
+    timeout=$(wire_ao_rollout_timeout) || return 1
+    deadline=$((SECONDS + timeout))
+  fi
   for dep in automation-orchestrator-backend automation-orchestrator-worker \
     automation-orchestrator-background-worker; do
-    kubectl rollout status "deployment/${dep}" -n "$AO_NAMESPACE" --timeout=300s >/dev/null 2>&1 || true
+    if ! kubectl get deployment "$dep" -n "$AO_NAMESPACE" >/dev/null 2>&1; then
+      wire_log "  Skipping ${dep} rollout; deployment not found"
+      continue
+    fi
+    remaining=$((deadline - SECONDS))
+    if [ "$remaining" -lt 1 ]; then
+      remaining=1
+    fi
+    wire_log "  Waiting for ${dep} rollout..."
+    if kubectl rollout status "deployment/${dep}" -n "$AO_NAMESPACE" "--timeout=${remaining}s"; then
+      wire_log "  ✓ ${dep} rollout complete"
+    else
+      rc=$?
+      wire_warn "Rollout failed for ${dep} (kubectl exit ${rc})"
+      failed=1
+    fi
   done
+  return "$failed"
 }
 
 wire_ingress_router_ip() {
@@ -285,14 +324,12 @@ wire_ingress_router_ip() {
 }
 
 # Route hostnames only (never *.svc.cluster.local — those must keep kube-dns).
-# Include Ollama so LLM calls survive CoreDNS rewrite wipes the same way AAP/MCP do.
 wire_ao_route_hosts_json() {
   local h
   {
     h=$(wire_aap_route_host) && [ -n "$h" ] && printf '%s\n' "$h"
     h=$(wire_ao_route_host) && [ -n "$h" ] && printf '%s\n' "$h"
     h=$(wire_mcp_route_host) && [ -n "$h" ] && printf '%s\n' "$h"
-    h=$(wire_ollama_route_host) && [ -n "$h" ] && printf '%s\n' "$h"
   } | awk 'NF && !seen[$0]++' | jq -R . | jq -s -c .
 }
 
@@ -312,7 +349,7 @@ wire_ao_host_aliases_current() {
 # resolve. Pin route hostnames to the ingress router in /etc/hosts so AO workers
 # do not depend on that rewrite (same pattern as the portal addon).
 wire_ao_route_host_aliases() {
-  local router_ip hosts_json dep patched=0 patch
+  local router_ip hosts_json dep patched=0 patch deadline="${1:-}"
 
   if ! wire_ao_deployed; then
     return 0
@@ -346,7 +383,9 @@ wire_ao_route_host_aliases() {
 
   if [ "$patched" -eq 1 ]; then
     wire_log "  Restarting AO backend/worker so route hostAliases take effect..."
-    wire_ao_wait_for_workload_rollout
+    if ! wire_ao_wait_for_workload_rollout "$deadline"; then
+      return 1
+    fi
   fi
   wire_log "  ✓ AO pods resolve route hosts via hostAliases (${router_ip})"
 }
@@ -388,7 +427,7 @@ wire_restore_coredns_route_rewrite() {
 }
 
 wire_ao_network_access() {
-  local allowed_json host_count dep patched=0
+  local allowed_json host_count dep patched=0 timeout deadline
 
   if ! wire_ao_deployed || ! wire_aap_deployed; then
     return 0
@@ -399,13 +438,21 @@ wire_ao_network_access() {
     wire_warn "Could not build AO integration allow-list hostnames"
     return 1
   fi
+  timeout=$(wire_ao_rollout_timeout) || return 1
+  deadline=$((SECONDS + timeout))
 
   # Independent of the allow-list env: CoreDNS rewrite is wiped by MicroShift
   # even when APP_INTEGRATION_URL_ALLOWED_HOSTS is already correct.
-  wire_ao_route_host_aliases || true
+  if ! wire_ao_route_host_aliases "$deadline"; then
+    wire_warn "AO hostAliases could not be refreshed; continuing with integration allow-list setup"
+  fi
 
   if wire_ao_network_access_current "$allowed_json"; then
     wire_log "  ✓ AO integration allow-list already configured"
+    if ! wire_ao_wait_for_workload_rollout "$((SECONDS + 5))"; then
+      wire_warn "AO integration allow-list is configured, but workloads are not healthy"
+      return 1
+    fi
     return 0
   fi
 
@@ -426,7 +473,10 @@ wire_ao_network_access() {
     return 1
   fi
 
-  wire_ao_wait_for_workload_rollout
+  if ! wire_ao_wait_for_workload_rollout "$deadline"; then
+    wire_warn "AO integration allow-list workloads did not all roll out successfully"
+    return 1
+  fi
   wire_ao_restart_remaining_ao_deployments
   host_count=$(echo "$allowed_json" | jq 'length' 2>/dev/null || echo "?")
   wire_log "  ✓ AO integration allow-list applied (${host_count} hostnames)"
@@ -1146,17 +1196,20 @@ wire_ao_llm() {
 wire_ao_ollama() {
   local ollama_url cred_id config_json
 
-  if ! wire_ollama_deployed || ! wire_ao_deployed; then
+  if ! wire_ao_deployed; then
+    return 0
+  fi
+  if [ -z "$WIRE_OLLAMA_MODEL" ]; then
+    wire_warn "No Ollama model chosen for AO; skipping the LLM provider"
+    wire_warn "  Run 'aap-demo enable ao' to choose one, or set OLLAMA_MODEL"
     return 0
   fi
 
   ollama_url=$(wire_ollama_url_for_ao)
-  if [ -z "$ollama_url" ]; then
-    wire_warn "Could not determine Ollama route URL for AO integration"
-    return 1
-  fi
+  local allow_http=false
+  case "$ollama_url" in http://*) allow_http=true ;; esac
 
-  wire_log "Wiring Automation Orchestrator → Ollama LLM provider..."
+  wire_log "Wiring Automation Orchestrator → host Ollama at ${ollama_url}..."
 
   cred_id=$(
     wire_ao_ensure_credential \
@@ -1169,12 +1222,13 @@ wire_ao_ollama() {
   # using wire_ao_integration_config_json which doesn't know about this field.
   config_json=$(jq -n \
     --arg url "$ollama_url" \
+    --argjson allow_http "$allow_http" \
     '{
       integration_type: "llm_provider",
       provider_hint: "custom",
       base_url: $url,
-      allow_http: true,
-      insecure_skip_tls_verify: true
+      allow_http: $allow_http,
+      insecure_skip_tls_verify: false
     }')
 
   local name="aap-demo Ollama"

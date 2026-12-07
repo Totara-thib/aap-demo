@@ -13,6 +13,9 @@ class AapDemoError(Exception):
     """Base for every error the CLI turns into a non-zero exit."""
 
     exit_code = 1
+    #: ``main`` ends the error with the aap-demo version unless this is False,
+    #: which ``run`` sets for --quiet and --output json|yaml.
+    version_footer = True
 
     def __init__(self, message: str, *, hint: Optional[str] = None) -> None:
         super().__init__(message)
@@ -61,9 +64,19 @@ class PlaybookError(AapDemoError):
 
 
 class ConfigError(AapDemoError):
-    """Config file or resolved-configuration validation failure."""
+    """Config file or resolved-configuration validation failure.
+
+    ``unknown_setting`` marks a key this release does not know. A newer aap-demo
+    usually wrote it, so updating is the fix rather than editing the file.
+    """
 
     exit_code = 2
+
+    def __init__(
+        self, message: str, *, hint: Optional[str] = None, unknown_setting: bool = False
+    ) -> None:
+        super().__init__(message, hint=hint)
+        self.unknown_setting = unknown_setting
 
 
 class NotImplementedYetError(AapDemoError):

@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- `aap-demo create` waits for the node to take pods before it installs metrics-server and NFS. On a
+  fresh VM the node stayed not-ready for about 10 minutes after the API answered, and create failed
+  with "nfs-server did not become ready".
+- `create`, `deploy`, `start`, `redeploy`, `redeploy-all`, `destroy`, `enable` and `disable` start
+  with the aap-demo version, and errors end with it, including usage errors, so a pasted failure says
+  which release hit it. The line goes to stderr and is skipped with `--quiet` and `--output json|yaml`.
+- `aap-demo create --ocp-version` with a version CRC does not ship passes the downloaded bundle to
+  `crc setup` too, so CRC no longer also downloads its own bundle (1.8 GB for 4.22.13).
+- `aap-demo update` runs when the configuration file has an error, so a release that does not know a
+  setting saved by a newer one can still update itself (#394). That error now suggests `aap-demo update`.
+- AO's `ollama` provider now uses Ollama running on the host instead of an in-cluster pod (ADR-046).
+  `enable ao` checks that Ollama runs and the cluster reaches it, and uses a model you have pulled.
+  aap-demo no longer installs Ollama or downloads a default model (`qwen2.5:3b` is gone).
+- `aap-demo create` turns on CRC `host-network-access` for a new VM on macOS and Windows.
+  `AAP_DEMO_HOST_NETWORK_ACCESS=false` creates the VM without it.
+- `aap-demo enable ollama` is removed; `aap-demo disable ollama` removes an in-cluster Ollama from an
+  earlier release.
+- The Bash (`aap-demo-v1`) and PowerShell paths also use the host's Ollama: `enable ao` runs the same
+  checks and saves the model as `OLLAMA_MODEL`, their `create` sets `host-network-access`, and
+  `ao-pr-testing` loads the model on the host. `portal-operator` no longer offers to scale Ollama down.
+- `aap-demo destroy`, and `aap-demo create` on a new VM, clear the list of enabled addons, which
+  described the old cluster. Addon settings are kept. `enable ao` also checks the cluster for MCP Server
+  instead of trusting that list, and installs it when it is missing (#387).
+- AO's `external` provider accepts `http://` URLs and hosts outside aap-demo's routes.
 - Fix Keycloak OIDC configuration for Automation Orchestrator login and group mapping.
 - Add audience, username, and email claims required by AAP Gateway and Automation Orchestrator.
 - Ensure generated test users have complete profile fields for OIDC authentication.

@@ -109,6 +109,77 @@ def _prepare(
     return runner
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_a_new_vm_gets_host_network_access_where_crc_supports_it(
+    app_ctx, tmp_path, monkeypatch, supported
+) -> None:
+    import platform
+
+    systems = (platform.system(),) if supported else ()
+    monkeypatch.setattr(bootstrap, "HOST_NETWORK_SYSTEMS", systems)
+    runner = _prepare(app_ctx, tmp_path, first_status='{"crcStatus": "Unknown"}')
+    bootstrap.create(
+        app_ctx, sleep=lambda _s: None, host=(8, 32768), which=lambda name: "/bin/" + name
+    )
+    setting = "crc config set host-network-access true"
+    assert runner.called(setting) is supported
+    if supported:
+        # CRC reads it when crc setup runs, before the VM exists.
+        assert runner.index_of(setting) < runner.index_of("crc setup")
+        out = app_ctx.console.stdout + app_ctx.console.stderr
+        assert "can reach services on this host" in out
+        assert "AAP_DEMO_HOST_NETWORK_ACCESS=false" in out
+
+
+@pytest.mark.parametrize("value", ["false", "0", "No", "off"])
+def test_host_network_access_can_be_turned_off(app_ctx, tmp_path, monkeypatch, value) -> None:
+    import platform
+
+    monkeypatch.setattr(bootstrap, "HOST_NETWORK_SYSTEMS", (platform.system(),))
+    runner = _prepare(app_ctx, tmp_path, first_status='{"crcStatus": "Unknown"}')
+    app_ctx.env = {**app_ctx.env, bootstrap.HOST_NETWORK_ENV: value}
+    bootstrap.create(
+        app_ctx, sleep=lambda _s: None, host=(8, 32768), which=lambda name: "/bin/" + name
+    )
+    # Set explicitly, so an earlier crc config set ... true does not carry over.
+    setting = "crc config set host-network-access false"
+    assert runner.index_of(setting) < runner.index_of("crc setup")
+    assert not runner.called("crc config set host-network-access true")
+    assert "AO_LLM_PROVIDER=external" in app_ctx.console.stdout + app_ctx.console.stderr
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_a_failed_host_network_access_setting_is_reported(
+    app_ctx, tmp_path, monkeypatch, value
+) -> None:
+    import platform
+
+    monkeypatch.setattr(bootstrap, "HOST_NETWORK_SYSTEMS", (platform.system(),))
+    runner = _prepare(app_ctx, tmp_path, first_status='{"crcStatus": "Unknown"}')
+    setting = ("crc", "config", "set", "host-network-access", value)
+    runner._rules.insert(
+        0, (setting, CompletedCommand(argv=setting, returncode=1, stderr="config is read-only"))
+    )
+    app_ctx.env = {**app_ctx.env, bootstrap.HOST_NETWORK_ENV: value}
+
+    def create() -> None:
+        bootstrap.create(
+            app_ctx, sleep=lambda _s: None, host=(8, 32768), which=lambda name: "/bin/" + name
+        )
+
+    if value == "false":
+        # Never create a VM the user asked to keep off the host.
+        with pytest.raises(AapDemoError, match="Could not turn off"):
+            create()
+        assert not runner.called("crc setup")
+    else:
+        create()
+        out = app_ctx.console.stdout + app_ctx.console.stderr
+        assert "Could not turn on CRC host-network-access" in out
+        assert "config is read-only" in out
+        assert "CRC host network access: on" not in out
+
+
 def test_create_refuses_a_cluster_that_is_already_running(app_ctx, tmp_path) -> None:
     _prepare(app_ctx, tmp_path, first_status='{"crcStatus": "Running"}')
     try:
@@ -381,7 +452,52 @@ def test_destroy_forgets_what_described_the_old_cluster(app_ctx, tmp_path) -> No
         "namespace": "fleet",
         "nodes": [NODE],
     }
-    assert app_ctx.config.get("addons.enabled") == ["other"]
+    assert app_ctx.config.get("addons.enabled") == []
+    assert "Cleared the addons recorded for the old cluster (fleet, other)" in (
+        app_ctx.console.stdout + app_ctx.console.stderr
+    )
+
+
+def _with_addons(app_ctx) -> None:
+    app_ctx.config.set("addons.enabled", ["mcp-server", "ao"])
+    app_ctx.config.set("addons.options", {"ao": {"ollama_model": "granite:8b"}})
+
+
+@pytest.mark.parametrize(
+    "first_status",
+    ['{"crcStatus": "Unknown"}', '{"crcStatus": "Stopped"}', "{}"],
+)
+def test_create_on_a_new_vm_clears_the_old_addon_list(app_ctx, tmp_path, first_status) -> None:
+    _prepare(app_ctx, tmp_path, first_status=first_status)
+    _with_addons(app_ctx)
+    bootstrap.create(
+        app_ctx, sleep=lambda _s: None, host=(8, 32768), which=lambda name: "/bin/" + name
+    )
+    assert app_ctx.config.get("addons.enabled") == []
+    assert app_ctx.config.get("addons.options") == {"ao": {"ollama_model": "granite:8b"}}
+    assert "Cleared the addons recorded for the old cluster (mcp-server, ao)" in (
+        app_ctx.console.stdout + app_ctx.console.stderr
+    )
+
+
+@pytest.mark.parametrize(
+    "first_status",
+    ['{"crcStatus": "Stopped", "openshiftVersion": "4.22.0"}', '{"crcStatus": "Unknown"}'],
+)
+def test_create_starting_an_existing_vm_keeps_the_addon_list(
+    app_ctx, tmp_path, first_status
+) -> None:
+    _prepare(app_ctx, tmp_path, first_status=first_status)
+    # CRC did not answer for the second case, but its machine directory holds a VM.
+    (tmp_path / "home" / ".crc" / "machines" / "crc" / "config.json").write_text("{}")
+    _with_addons(app_ctx)
+    try:
+        bootstrap.create(
+            app_ctx, sleep=lambda _s: None, host=(8, 32768), which=lambda name: "/bin/" + name
+        )
+    except AapDemoError:
+        pass  # Whether the start succeeds is not what this checks.
+    assert app_ctx.config.get("addons.enabled") == ["mcp-server", "ao"]
 
 
 def test_destroy_preserves_config_when_delete_fails(app_ctx) -> None:
@@ -452,6 +568,38 @@ def test_create_stops_when_crc_setup_fails(app_ctx, tmp_path) -> None:
 
     assert not runner.called("crc start")
     assert not any("setcap" in command for command in runner.commands)
+
+
+def test_a_failed_setup_names_the_bundle_in_its_hint(app_ctx, tmp_path, monkeypatch) -> None:
+    runner = _prepare(app_ctx, tmp_path, first_status='{"crcStatus": "Unknown"}')
+    runner._rules.insert(0, (("crc", "setup"), CompletedCommand(argv=("crc",), returncode=1)))
+    app_ctx.config.set("crc.ocp_version", "5")
+    bundle = tmp_path / "crc_microshift_vfkit_5.0.0_arm64.crcbundle"
+    monkeypatch.setattr(bootstrap.bundle_fetch, "ensure_bundle", lambda ctx, version: bundle)
+
+    with pytest.raises(AapDemoError) as excinfo:
+        bootstrap.create(
+            app_ctx, sleep=lambda _s: None, host=(8, 32768), which=lambda name: "/bin/" + name
+        )
+    assert (
+        f"Run `{bootstrap._shell_command(['crc', 'setup', '-b', str(bundle)])}` in a terminal"
+        in (excinfo.value.hint or "")
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "windows", "posix"),
+    [
+        (r"C:\Users\a\x.crcbundle", r"C:\Users\a\x.crcbundle", r"'C:\Users\a\x.crcbundle'"),
+        (r"C:\Users\A B\x.crcbundle", r'"C:\Users\A B\x.crcbundle"', r"'C:\Users\A B\x.crcbundle'"),
+        (r"C:\R&D\x.crcbundle", r'"C:\R&D\x.crcbundle"', r"'C:\R&D\x.crcbundle'"),
+        ("/Users/a/x.crcbundle", "/Users/a/x.crcbundle", "/Users/a/x.crcbundle"),
+    ],
+)
+def test_the_setup_hint_quotes_paths_for_the_hosts_shell(path, windows, posix) -> None:
+    argv = ["crc", "setup", "-b", path]
+    assert bootstrap._shell_command(argv, windows=True) == f"crc setup -b {windows}"
+    assert bootstrap._shell_command(argv, windows=False) == f"crc setup -b {posix}"
 
 
 def test_create_keeps_an_older_bundle_when_config_lowers_the_floor(app_ctx, tmp_path) -> None:
@@ -573,6 +721,8 @@ def test_create_ocp_5_starts_the_verified_bundle(app_ctx, tmp_path, monkeypatch)
     )
 
     assert fetched == ["5.0.0"]
+    # setup gets the same file, so CRC does not download the bundle it ships.
+    assert f"crc setup -b {bundle}" in runner.commands
     start = next(c for c in runner.commands if c.startswith("crc start -p"))
     assert start.endswith(f"-b {bundle}")
     assert "MicroShift: 5.0.0" in app_ctx.console.stdout
@@ -595,6 +745,138 @@ def test_an_unreachable_mirror_is_a_retry_message(app_ctx, tmp_path, monkeypatch
     assert not any(c.startswith(("crc start", "crc config set")) for c in runner.commands)
 
 
+# --- waiting for the node before scheduling anything ---------------------------
+
+_TAINTED = json.dumps(
+    {
+        "items": [
+            {
+                "metadata": {"name": "api.crc.testing"},
+                "spec": {
+                    "taints": [{"key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"}]
+                },
+                "status": {"conditions": [{"type": "Ready", "status": "False"}]},
+            }
+        ]
+    }
+)
+_READY = '{"items":[{"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}'
+
+
+def _nodes(*bodies: str):
+    """``kubectl --kubeconfig ... get nodes`` answers in order, then the last one."""
+    seen = {"n": 0}
+
+    def answer(argv):
+        body = bodies[min(seen["n"], len(bodies) - 1)]
+        seen["n"] += 1
+        return CompletedCommand(argv=tuple(argv), returncode=0, stdout=body)
+
+    return answer
+
+
+def test_create_waits_for_the_node_before_nfs(app_ctx, tmp_path) -> None:
+    # On a fresh VM the API answered ~10 minutes before the node took pods,
+    # and NFS's 240s wait failed (2026-12-08).
+    runner = _prepare(app_ctx, tmp_path, first_status='{"crcStatus": "Unknown"}')
+    runner._rules.insert(0, (("kubectl", "--kubeconfig"), _nodes(_TAINTED, _TAINTED, _READY)))
+    slept: list = []
+
+    bootstrap.create(
+        app_ctx, sleep=slept.append, host=(8, 32768), which=lambda name: "/bin/" + name
+    )
+
+    assert slept.count(bootstrap.NODE_READY_PAUSE_SECONDS) == 2
+    out = app_ctx.console.stdout
+    assert "api.crc.testing is not Ready" in out
+    assert "Node is ready for pods" in out
+    commands = runner.commands
+    first_ready = [i for i, c in enumerate(commands) if c.startswith("kubectl --kubeconfig")][2]
+    nfs = next(i for i, c in enumerate(commands) if "deployment/nfs-server" in c)
+    assert first_ready < nfs
+
+
+def test_create_stops_when_the_node_never_takes_pods(app_ctx, tmp_path, monkeypatch) -> None:
+    runner = _prepare(app_ctx, tmp_path, first_status='{"crcStatus": "Unknown"}')
+    runner._rules.insert(0, (("kubectl", "--kubeconfig"), _nodes(_TAINTED)))
+    monkeypatch.setattr(bootstrap, "NODE_READY_ATTEMPTS", 3)
+
+    with pytest.raises(AapDemoError, match="not ready for pods after 0 minutes") as excinfo:
+        bootstrap.create(
+            app_ctx, sleep=lambda _s: None, host=(8, 32768), which=lambda name: "/bin/" + name
+        )
+    assert "api.crc.testing is not Ready" in excinfo.value.message
+    assert "kubectl describe nodes" in excinfo.value.hint
+    assert not any("metrics-server" in c or "nfs-server" in c for c in runner.commands)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ('{"items": []}', "no node has registered yet"),
+        ("not json", "the API did not list the nodes"),
+        (_TAINTED, "api.crc.testing is not Ready"),
+        (
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "metadata": {"name": "n1"},
+                            "spec": {"taints": [{"key": "k", "effect": "NoSchedule"}]},
+                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                        }
+                    ]
+                }
+            ),
+            "n1 has the taint k",
+        ),
+        (
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "spec": {"taints": [{"key": "k", "effect": "PreferNoSchedule"}]},
+                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                        }
+                    ]
+                }
+            ),
+            None,
+        ),
+        (
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "metadata": {"name": "n1"},
+                            "spec": {"unschedulable": True},
+                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                        }
+                    ]
+                }
+            ),
+            "n1 is cordoned",
+        ),
+        (_READY, None),
+    ],
+    ids=["none", "garbage", "not-ready", "no-schedule", "prefer-no-schedule", "cordoned", "ready"],
+)
+def test_node_blocker(tmp_path, body, expected) -> None:
+    from aap_demo.infra import crc as infra_crc
+
+    runner = FakeRunner().ok("kubectl", stdout=body)
+    assert infra_crc.node_blocker(runner, tmp_path / "kubeconfig") == expected
+
+
+def test_node_blocker_when_the_api_does_not_answer(tmp_path) -> None:
+    from aap_demo.infra import crc as infra_crc
+
+    runner = FakeRunner().fail("kubectl", stderr="connection refused")
+    assert infra_crc.node_blocker(runner, tmp_path / "kubeconfig") == (
+        "the API did not list the nodes"
+    )
+
+
 def test_create_default_downloads_nothing(app_ctx, tmp_path, monkeypatch) -> None:
     runner = _prepare(app_ctx, tmp_path, first_status='{"crcStatus": "Unknown"}')
 
@@ -607,6 +889,8 @@ def test_create_default_downloads_nothing(app_ctx, tmp_path, monkeypatch) -> Non
     )
     start = next(c for c in runner.commands if c.startswith("crc start -p"))
     assert " -b " not in start
+    assert "crc setup" in runner.commands
+    assert not any(c.startswith("crc setup -b") for c in runner.commands)
 
 
 def test_create_refuses_an_existing_vm_of_another_version(app_ctx, tmp_path) -> None:

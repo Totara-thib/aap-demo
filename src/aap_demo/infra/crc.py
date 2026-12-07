@@ -151,13 +151,17 @@ def has_instance(runner: Any, *, home: Optional[Path] = None) -> bool:
     that was never created. A real VM includes ``openshiftVersion``. A status
     call that does not answer falls back to CRC's machine directory.
     """
-    data = status_json(runner)
+    return instance_from_status(status_json(runner), home if home is not None else Path.home())
+
+
+def instance_from_status(data: Dict[str, Any], home: Path) -> bool:
+    """``has_instance`` for a ``crc status -o json`` answer already read."""
     status = str(data.get("crcStatus") or "")
     if status == "Running":
         return True
     if status == "Stopped" and str(data.get("openshiftVersion") or "").strip():
         return True
-    return machine_exists(home if home is not None else Path.home())
+    return machine_exists(home)
 
 
 def get_name(preset: str) -> str:
@@ -500,6 +504,55 @@ def _api_healthy(data: Dict[str, Any], runner: Any, kubeconfig: Path) -> bool:
         )
     except (AapDemoError, OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
+
+
+def node_blocker(runner: Any, kubeconfig: Path) -> Optional[str]:
+    """Why the node cannot take pods yet, or None when it can.
+
+    After create restarts MicroShift for the nip.io domain, the API answers
+    minutes before the node is Ready. Until then the node carries the
+    ``node.kubernetes.io/not-ready`` taint and nothing schedules. A cordoned
+    node is checked directly, since its ``unschedulable`` taint can lag.
+    """
+    try:
+        result = runner.run(
+            [
+                "kubectl",
+                "--kubeconfig",
+                str(kubeconfig),
+                "get",
+                "nodes",
+                "-o",
+                "json",
+                "--request-timeout=5s",
+            ],
+            timeout=7,
+        )
+    except (AapDemoError, OSError) as exc:
+        return f"the API did not answer ({exc})"
+    if not result.ok:
+        return "the API did not list the nodes"
+    try:
+        nodes = json.loads(result.stdout)["items"]
+    except (ValueError, KeyError, TypeError):
+        return "the API did not list the nodes"
+    if not nodes:
+        return "no node has registered yet"
+    for node in nodes:
+        name = str((node.get("metadata") or {}).get("name") or "the node")
+        conditions = (node.get("status") or {}).get("conditions") or []
+        if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions):
+            return f"{name} is not Ready"
+        if (node.get("spec") or {}).get("unschedulable"):
+            return f"{name} is cordoned"
+        taints = [
+            str(t.get("key"))
+            for t in (node.get("spec") or {}).get("taints") or []
+            if t.get("effect") in ("NoSchedule", "NoExecute")
+        ]
+        if taints:
+            return f"{name} has the taint {', '.join(taints)}"
+    return None
 
 
 def wait_until_stable(

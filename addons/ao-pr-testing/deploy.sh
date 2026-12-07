@@ -85,6 +85,8 @@ ACTION=deploy
 
 export NAMESPACE AO_NAMESPACE
 source "$REPO_ROOT/includes/addon-wire.sh"
+# shellcheck source=../../includes/ao-host-ollama.sh
+source "$REPO_ROOT/includes/ao-host-ollama.sh"
 # shellcheck source=lib/model-config.sh
 source "$SCRIPT_DIR/lib/model-config.sh"
 
@@ -551,9 +553,11 @@ YAML
 }
 
 allow_openshift_mcp_route() {
-  local current allowed router_ip hosts_json dep patch
+  local current allowed router_ip hosts_json dep patch timeout deadline
   router_ip=$(wire_ingress_router_ip)
   [ -n "$router_ip" ] || return 0
+  timeout=$(wire_ao_rollout_timeout) || die 'AO rollout timeout is invalid'
+  deadline=$((SECONDS + timeout))
   hosts_json=$(wire_ao_route_hosts_json | jq --arg host "$MCP_ROUTE_HOST" '. + [$host] | unique')
 
   for dep in automation-orchestrator-backend automation-orchestrator-worker \
@@ -577,7 +581,8 @@ allow_openshift_mcp_route() {
     kubectl patch deployment "$dep" -n "$AO_NAMESPACE" --type=strategic \
       -p "$patch" >/dev/null 2>&1 || warn "Could not add $MCP_ROUTE_HOST to AO host aliases"
   done
-  wire_ao_wait_for_workload_rollout
+  wire_ao_wait_for_workload_rollout "$deadline" \
+    || die 'AO workloads did not roll out after adding the OpenShift MCP route'
 }
 
 ensure_openshift_integration() {
@@ -650,10 +655,15 @@ find_configured_model() {
 warm_ollama_model() {
   [ "${AO_LLM_PROVIDER:-ollama}" = ollama ] || return 0
   [ "$(env_value AO_PR_TESTING_WARM_MODEL true)" = true ] || return 0
-  printf '  Warming Ollama model: %s\n' "$PLAIBOOK_MODEL"
-  kubectl exec -n aap-demo-ollama deploy/ollama -- \
-    ollama run "$PLAIBOOK_MODEL" 'Respond with READY only.' \
-    >/dev/null 2>&1 \
+  local api
+  # Ollama runs on the host (ADR-046). Load the model there and keep it loaded
+  # so the first review does not wait for it.
+  api=$(ao_host_ollama_host_api "$(ao_host_ollama_base_url)")
+  printf '  Warming Ollama model on the host: %s\n' "$PLAIBOOK_MODEL"
+  curl --noproxy '*' -fsS -m "$(env_value AO_PR_TESTING_WARM_TIMEOUT 600)" \
+    -H 'Content-Type: application/json' \
+    -d "$(jq -cn --arg m "$PLAIBOOK_MODEL" '{model: $m, prompt: "Respond with READY only.", stream: false, keep_alive: "30m"}')" \
+    "${api}/api/generate" >/dev/null 2>&1 \
     || warn "Could not warm Ollama model $PLAIBOOK_MODEL; AO will load it on demand"
 }
 
@@ -855,7 +865,7 @@ ensure_plaibook_job_template
 deploy_openshift_mcp
 grant_dev_read_access
 wire_restore_coredns_route_rewrite || warn 'CoreDNS route rewrite could not be refreshed'
-wire_ao_network_access || warn 'AO integration allow-list could not be refreshed'
+wire_ao_network_access || die 'AO integration allow-list could not be refreshed'
 allow_openshift_mcp_route
 AO_ACCESS_TOKEN=$(wire_ao_login_token)
 export AO_ACCESS_TOKEN
