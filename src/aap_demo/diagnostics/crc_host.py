@@ -8,8 +8,10 @@ the VM's network, and (on macOS) the SSH forward it serves on 127.0.0.1:2222.
 
 from __future__ import annotations
 
+import ntpath
 import os
 import platform
+import posixpath
 import shutil
 import socket
 from dataclasses import dataclass
@@ -162,7 +164,8 @@ def check(probe: HostProbe, rec: Any) -> HostFindings:
         # (bash, an older pkg, a removed binary) gives the VM a stale daemon.
         program = lines[0].split()[0]
         daemon_target, crc_target = probe.resolve(program), probe.resolve(crc)
-        if os.path.isabs(program) and daemon_target != crc_target:
+        path_module = ntpath if probe.system == "Windows" else posixpath
+        if path_module.isabs(program) and daemon_target != crc_target:
             failed = True
             rec.fail(
                 f"crc daemon runs {program} ({daemon_target}), "

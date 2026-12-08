@@ -54,3 +54,18 @@ def _no_host_tools(monkeypatch: pytest.MonkeyPatch, _stub_dir: Path) -> None:
     # subprocess.run and check_output look Popen up here, so this also covers
     # code that does not go through SubprocessRunner.
     monkeypatch.setattr(subprocess, "Popen", _GuardedPopen)
+
+
+@pytest.fixture
+def create_symlink():
+    """Create a symlink, skipping only when Windows withholds the privilege."""
+
+    def create(link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows symlink privilege is unavailable for this test run")
+            raise
+
+    return create
