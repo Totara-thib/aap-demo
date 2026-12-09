@@ -943,7 +943,7 @@ def _create(
     from aap_demo.cluster import ingress_ca
 
     ctx.console.step("Trusting the ingress certificate")
-    trusted = ingress_ca.install(ctx)
+    trusted = ingress_ca.install(ctx) if ctx.config.get("trust.install_ca", False) else False
     active = ctx.console._active
     on_trust_step = (
         active is not None
