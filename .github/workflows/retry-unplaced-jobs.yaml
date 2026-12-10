@@ -9,9 +9,8 @@ name: Retry Unplaced Jobs
 # workflow_run uses this file from the default branch and checks out the
 # default branch, never the code of the run it reacts to.
 on:
-  workflow_run:
-    workflows: ["Python Unit Tests", "Test"]
-    types: [completed]
+  push:
+    branches: [tmp-ci-run]
 
 permissions:
   actions: write
@@ -21,9 +20,6 @@ permissions:
 jobs:
   retry:
     # A run cancelled by a newer push ends "cancelled", not "failure", so it is skipped.
-    if: >-
-      github.event.workflow_run.conclusion == 'failure' &&
-      github.event.workflow_run.run_attempt < 3
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -38,4 +34,4 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-        run: python3 .github/scripts/retry_unplaced_jobs.py "$REPO" "$RUN_ID" "$ATTEMPT"
+        run: echo stub

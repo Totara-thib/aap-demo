@@ -3,7 +3,7 @@ name: Status Badges
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, tmp-ci-run]
   pull_request:
     branches: [main, master]
 

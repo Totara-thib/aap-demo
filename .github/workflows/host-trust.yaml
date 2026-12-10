@@ -12,7 +12,7 @@ on:
       - 'tests/system/**'
       - '.github/workflows/host-trust.yaml'
   push:
-    branches: [main, master]
+    branches: [main, master, tmp-ci-run]
     paths:
       - 'src/aap_demo/cluster/ingress_ca.py'
       - 'src/aap_demo/exec/runner.py'

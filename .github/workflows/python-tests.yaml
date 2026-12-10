@@ -10,7 +10,7 @@ on:
       - 'pyproject.toml'
       - '.github/workflows/python-tests.yaml'
   push:
-    branches: [main, master]
+    branches: [main, master, tmp-ci-run]
     paths:
       - 'src/**'
       - 'tests/**'
