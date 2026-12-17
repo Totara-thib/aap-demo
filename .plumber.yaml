@@ -1,0 +1,17 @@
+# Plumber settings for this repository: only the differences from the
+# built-in defaults. https://github.com/getplumber/plumber
+extends: plumber:default
+
+github:
+  controls:
+    githubActionMustComeFromAuthorizedSources:
+      includePlumberDefaults: true
+      trustedGithubActions:
+        # Third-party actions these workflows use on purpose.
+        - amannn/action-semantic-pull-request
+        - ibiqlik/action-yamllint
+    tagMustBeProtected:
+      # Release tags have no ruleset yet (ISSUE-510, a repository setting:
+      # https://getplumber.io/docs/cli/issues/ISSUE-510). Delete these two
+      # lines once a tag ruleset covers them.
+      enabled: false

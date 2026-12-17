@@ -1,0 +1,41 @@
+---
+name: Plumber
+
+# Checks the GitHub Actions workflows for supply chain and token risks
+# (an action that can move, a token that widens, a checkout that keeps the
+# token, untrusted input in a script) on every pull request and push to main.
+# The job fails under 85 of 100 points. Nothing leaves the repository: the
+# findings go to code scanning and to a run artifact.
+# https://github.com/getplumber/plumber
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  plumber:
+    name: Workflow security check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Read the workflow states and one run log to prove the token scope.
+      actions: read
+      # Upload the findings to code scanning.
+      security-events: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Plumber
+        uses: getplumber/plumber@5af465042dd0f62daaecc670b7cae4c32100179e # v0.7.38
+        with:
+          min-points: 85
+          # Pull requests from forks get a read-only token: skip the upload there.
+          upload-sarif: ${{ !github.event.pull_request.head.repo.fork }}
