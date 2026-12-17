@@ -12,7 +12,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, tmp-ci-run-1217]
 
 permissions:
   contents: read
